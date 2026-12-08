@@ -13,6 +13,7 @@ from pathlib import Path
 import adapters
 import anti_repeat
 import config
+import deep_think
 import memory
 import router
 import security
@@ -87,6 +88,13 @@ def _save_exchange(text, reply):
 
 def _generate_for(text, is_owner):
     if is_owner:
+        toggle = None
+        try:
+            toggle = deep_think.handle_command(text)
+        except Exception as e:
+            log.warning("深度思考命令处理失败：%s", e)
+        if toggle is not None:
+            return toggle
         store = ""
         try:
             store = memory.retrieve_memory(text)
@@ -100,7 +108,10 @@ def _generate_for(text, is_owner):
         context = "\n\n".join(parts)
         long_mode = any(k in text for k in anti_repeat.LONG_HINTS)
 
-        reply = router.generate_reply(text, context, cloud_memory_context="")
+        if deep_think.need_think(text):
+            reply = deep_think.two_stage(text, context, router.generate_reply)
+        else:
+            reply = router.generate_reply(text, context, cloud_memory_context="")
         if not reply:
             reply = "我在，刚才走神了，再说一遍？"
         if _anti.is_repeat(reply):
