@@ -76,6 +76,20 @@ FAST_DECAY_RATE = 0.8
 FAST_SUB_FLOOR = 5.0
 FAST_SUB_STEP = 2.0
 SLOW_DECAY_STEP = 1.0
+
+# ---- 分段遗忘曲线（2026-12-08，从上游实测版移植；BF_MEM_CURVE=old 退回上面的单段）----
+# 分数越高掉得越慢（比例越小/减法越轻）：常提的记忆自然活得久，不提的加速沉底。
+CURVE_MODE = (os.getenv("BF_MEM_CURVE") or "bands").strip().lower()
+FAST_BANDS = ((25.0, 0.80), (8.0, 0.90))   # fast ≥25 → ×0.80/天；≥8 → ×0.90/天
+FAST_TAIL_STEP = 2.0                        # fast <8  → −2.0/天（减法，否则永远到不了 0）
+SLOW_BANDS = ((20.0, 0.20), (5.0, 0.40))   # slow ≥20 → −0.2/天；≥5 → −0.4/天
+SLOW_TAIL_STEP = 0.60                       # slow <5  → −0.6/天
+EMOTION_DAMP = 0.60                         # 高情绪衰减量打 6 折（可选参数；高情绪入库默认走 Mem_Core 永久区）
+HIT_SATURATION = 30                         # 命中回血饱和：hit_total 越多回血越少
+HIT_SAT_FLOOR = 0.15                        # 饱和下限：回血最少保留 15%，不会完全归零
+# 健全性校验：慢轨低段的每日减量必须小于一次命中给的慢轨加分，
+# 否则「反复提」也永远攒不起 slow 轨（上游踩过的坑）。
+assert SLOW_TAIL_STEP < HIT_SLOW, "SLOW_TAIL_STEP(%s) 必须 < HIT_SLOW(%s)" % (SLOW_TAIL_STEP, HIT_SLOW)
 ZERO_EPS = 0.5
 MAX_CATCHUP_DAYS = 14
 MAX_KILL_RATIO = 0.30
@@ -107,17 +121,46 @@ def score_of(item):
     return real, display, state, rank
 
 
-def decay_step(fast, slow):
-    """衰减一天。低段必须走减法，否则永远到不了 0，墓碑就是死代码。"""
+def fast_rate(fast):
+    """快轨分段。返回 (kind, param)：kind=0 乘法（param=每日比例），kind=1 减法（param=每日步长）。"""
+    if CURVE_MODE == "old":
+        return (0, FAST_DECAY_RATE) if fast > FAST_SUB_FLOOR else (1, FAST_SUB_STEP)
+    for floor, rate in FAST_BANDS:
+        if fast >= floor:
+            return 0, rate
+    return 1, FAST_TAIL_STEP
+
+
+def slow_step(slow):
+    """慢轨分段：每日减法步长，分数越高减得越少。"""
+    if CURVE_MODE == "old":
+        return SLOW_DECAY_STEP
+    for floor, step in SLOW_BANDS:
+        if slow >= floor:
+            return step
+    return SLOW_TAIL_STEP
+
+
+def decay_step(fast, slow, high_emotion=False):
+    """衰减一天。低段必须走减法，否则永远到不了 0，墓碑就是死代码。
+
+    high_emotion=True 时衰减量打 EMOTION_DAMP 折（乘法段的比例向 1 靠、减法段的步长缩短）。
+    """
     fast = max(0.0, float(fast))
     slow = max(0.0, float(slow))
-    if fast > FAST_SUB_FLOOR:
-        fast *= FAST_DECAY_RATE
+    kind, param = fast_rate(fast)
+    if kind == 0:
+        if high_emotion:
+            param = 1.0 - (1.0 - param) * EMOTION_DAMP   # 例：0.80 → 0.92
+        fast *= param
     else:
-        fast -= FAST_SUB_STEP
+        fast -= param * (EMOTION_DAMP if high_emotion else 1.0)
     if fast < ZERO_EPS:
         fast = 0.0
-    slow = max(0.0, slow - SLOW_DECAY_STEP)
+    step = slow_step(slow)
+    if high_emotion:
+        step *= EMOTION_DAMP
+    slow = max(0.0, slow - step)
     if fast + slow < ZERO_EPS:
         fast = slow = 0.0
     return round(fast, 2), round(slow, 2)
@@ -516,9 +559,13 @@ def retrieve_memory(user_input):
                 log.warning("读记忆失败（%s）：%s", rel, e)
 
             # 命中回血：快轨 +10（封顶），慢轨 30 分钟内只 +1
+            # 2026-12-08 回血饱和：hit_total 越多、单次回血越少（下限 15%），
+            #   防止「天天提一条」把它抬成事实上的永久记忆。
             if rel.startswith(CORE_DIR.name + "/"):
                 continue
-            item["fast"] = min(FAST_CAP, float(item.get("fast") or 0.0) + HIT_FAST)
+            hit_total = int(item.get("hit_total") or 0)
+            sat = max(HIT_SAT_FLOOR, 1.0 - hit_total / max(1, HIT_SATURATION))
+            item["fast"] = min(FAST_CAP, float(item.get("fast") or 0.0) + HIT_FAST * sat)
             last_slow = 0.0
             if item.get("slow_date"):
                 try:
@@ -526,8 +573,9 @@ def retrieve_memory(user_input):
                 except ValueError:
                     last_slow = 0.0
             if now - last_slow > SLOW_DEDUP_SEC:
-                item["slow"] = float(item.get("slow") or 0.0) + HIT_SLOW
+                item["slow"] = float(item.get("slow") or 0.0) + HIT_SLOW * sat
                 item["slow_date"] = _now_iso()
+            item["hit_total"] = hit_total + 1
             item["hit_date"] = _now_iso()
             changed = True
 

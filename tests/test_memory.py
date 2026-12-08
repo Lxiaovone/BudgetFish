@@ -150,5 +150,68 @@ class MemoryTest(unittest.TestCase):
         self.assertGreaterEqual(s.get("alive", 0), 1)
 
 
+class DecayBandsTest(unittest.TestCase):
+    """分段遗忘曲线（2026-12-08 移植）：分数越高掉得越慢；回血随命中次数饱和。"""
+
+    def setUp(self):
+        for d in (mm.CORE_DIR, mm.DAILY_DIR, mm.FUZZY_DIR, mm.ARCHIVE_DIR):
+            for f in d.glob("*.txt"):
+                f.unlink()
+        mm._atomic_write_json(mm.INDEX_PATH, {"version": 2, "items": {}})
+
+    def test_fast_bands(self):
+        # ≥25 → ×0.80；≥8 → ×0.90；<8 → −2/天
+        self.assertEqual(mm.decay_step(30.0, 0.0), (24.0, 0.0))
+        self.assertEqual(mm.decay_step(10.0, 0.0), (9.0, 0.0))
+        self.assertEqual(mm.decay_step(5.0, 0.0), (3.0, 0.0))
+
+    def test_slow_bands(self):
+        # ≥20 → −0.2/天；≥5 → −0.4/天；<5 → −0.6/天
+        self.assertEqual(mm.decay_step(0.0, 25.0), (0.0, 24.8))
+        self.assertEqual(mm.decay_step(0.0, 10.0), (0.0, 9.6))
+        self.assertEqual(mm.decay_step(0.0, 3.0), (0.0, 2.4))
+
+    def test_emotion_damp(self):
+        # 高情绪：乘法段比例向 1 靠（0.80→0.88），慢轨步长打 6 折（0.4→0.24）
+        fast, slow = mm.decay_step(30.0, 10.0, high_emotion=True)
+        self.assertAlmostEqual(fast, 26.4, places=2)
+        self.assertAlmostEqual(slow, 9.76, places=2)
+
+    def test_hit_saturation(self):
+        # hit_total 到顶（30）后，一次命中只回 15%：fast +1.5、slow +0.15
+        path = mm.save_memory("周三考试很重要", ["考试"], False)
+        rel = _rel_of(path)
+        _patch_item(rel, fast=10.0, slow=5.0, hit_total=30, slow_date="")
+        mm.retrieve_memory("考试")
+        item = mm._read_index()["items"][rel]
+        self.assertAlmostEqual(item["fast"], 11.5, places=2)
+        self.assertAlmostEqual(item["slow"], 5.15, places=2)
+        self.assertEqual(item["hit_total"], 31)
+
+    def test_fresh_hit_full_recovery(self):
+        # 没命中过的记忆（hit_total=0）回血不打折：fast +10
+        path = mm.save_memory("周三考试很重要", ["考试"], False)
+        rel = _rel_of(path)
+        _patch_item(rel, fast=10.0, slow=5.0)
+        mm.retrieve_memory("考试")
+        item = mm._read_index()["items"][rel]
+        self.assertAlmostEqual(item["fast"], 20.0, places=2)
+        self.assertEqual(item.get("hit_total"), 1)
+
+    def test_old_mode_compat(self):
+        # BF_MEM_CURVE=old：回到单段老行为（×0.8 / <5 减 2；慢轨 −1/天）
+        old = mm.CURVE_MODE
+        try:
+            mm.CURVE_MODE = "old"
+            self.assertEqual(mm.decay_step(30.0, 10.0), (24.0, 9.0))
+            self.assertEqual(mm.decay_step(4.0, 10.0), (2.0, 9.0))
+        finally:
+            mm.CURVE_MODE = old
+
+    def test_sanity_slow_tail_below_hit(self):
+        # 慢轨低段每日减量必须小于一次命中给的加分，否则慢轨永远攒不起来
+        self.assertLess(mm.SLOW_TAIL_STEP, mm.HIT_SLOW)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
