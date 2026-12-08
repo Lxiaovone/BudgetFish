@@ -434,6 +434,7 @@ def save_memory(content, tags=None, is_emotion_high=False):
                 if rel not in arr:
                     arr.append(rel)
             _atomic_write_json(INDEX_PATH, data)
+            _embed_remember_async(rel, content)
         except Exception as e:
             log.warning("写索引失败（TXT 已落盘，稍后重建）：%s", e)
         log.info("记忆已保存：%s（fast=%s slow=%s）", path.name, INIT_FAST, INIT_SLOW)
@@ -449,6 +450,100 @@ def _ranked(entries):
         return (-weight, -rank, -_mtime(_abs(rel)))
 
     return sorted(entries, key=key)
+
+
+# ---------------------------------------------------------------- 语义层（可选）
+try:
+    import mem_embed
+except Exception:                                # 语义层缺了照常跑
+    mem_embed = None
+
+VEC_TOP = int(os.getenv("MEM_VEC_TOP") or "8")
+VEC_FLOOR = float(os.getenv("MEM_VEC_FLOOR") or "0.55")
+_VEC = {"index": None, "avail": (0.0, False), "lock": threading.Lock(), "warmed": False}
+
+
+def _embed_available():
+    if mem_embed is None:
+        return False
+    now = time.time()
+    ts, ok = _VEC["avail"]
+    if now - ts < 60:
+        return ok
+    ok = bool(mem_embed.available())
+    _VEC["avail"] = (now, ok)
+    return ok
+
+
+def _vector_index():
+    if mem_embed is None:
+        return None
+    with _VEC["lock"]:
+        if _VEC["index"] is None:
+            try:
+                _VEC["index"] = mem_embed.VectorIndex(BOT_HOME / "memory_vectors.json")
+            except Exception as e:
+                log.warning("向量库初始化失败（语义召回关闭）：%s", e)
+                return None
+        return _VEC["index"]
+
+
+def _embed_remember(rel, body):
+    """给一条记忆补向量；失败绝不影响落库。"""
+    if not _embed_available():
+        return
+    try:
+        idx = _vector_index()
+        if idx is None:
+            return
+        vec = mem_embed.embed_text(body)
+        if vec is not None:
+            idx.add(rel, vec)
+            idx.maybe_save(60.0)
+    except Exception as e:
+        log.debug("向量写入跳过：%s", e)
+
+
+def _embed_remember_async(rel, body):
+    if mem_embed is None:
+        return
+    threading.Thread(target=_embed_remember, args=(rel, body),
+                     daemon=True, name="mem-embed-add").start()
+
+
+def _warm_vectors():
+    """后台补齐缺失向量、清掉已不在索引里的向量；不阻塞启动。"""
+    if mem_embed is None:
+        return
+    with _VEC["lock"]:
+        if _VEC["warmed"]:
+            return
+        _VEC["warmed"] = True
+
+    def _work():
+        try:
+            if not _embed_available():
+                return
+            idx = _vector_index()
+            if idx is None:
+                return
+            data = _read_index()
+            pairs = []
+            for rel in (data.get("items") or {}):
+                try:
+                    body = _strip_header(_abs(rel).read_text(encoding="utf-8", errors="ignore"))
+                except OSError:
+                    continue
+                if body:
+                    pairs.append((rel, body))
+            n = mem_embed.build_missing(idx, pairs)
+            gone = idx.prune(set((data.get("items") or {}).keys()))
+            idx.save()
+            log.info("语义层：补向量 %d、清 %d，现有 %d", n, gone, len(idx))
+        except Exception as e:
+            log.warning("语义层预热失败（不影响记忆）：%s", e)
+
+    threading.Thread(target=_work, daemon=True, name="mem-embed").start()
 
 
 def retrieve_memory(user_input):
@@ -485,6 +580,20 @@ def retrieve_memory(user_input):
                 if score_of(item)[2] == "dead":      # 墓碑不进上下文
                     continue
                 hits[rel] = hits.get(rel, 0) + 1
+
+        # 语义层兜底：标签打中不足 2 条时，用 embedding 近邻补召回。
+        # 换说法也能召回；取不到向量就静默退回纯标签，不拖慢主流程。
+        if mem_embed is not None and len(hits) < 2 and _embed_available():
+            try:
+                idx = _vector_index()
+                qvec = mem_embed.embed_text(q) if idx is not None else None
+                if qvec is not None and idx is not None:
+                    for _sim, srel in idx.search(qvec, top=VEC_TOP, floor=VEC_FLOOR):
+                        sitem = items.get(srel)
+                        if sitem and score_of(sitem)[2] != "dead" and srel not in hits:
+                            hits[srel] = 0       # 语义候选：标签权重 0，排在标签命中之后
+            except Exception as e:
+                log.debug("语义召回跳过：%s", e)
 
         if not hits:
             return ""
@@ -636,6 +745,7 @@ def init():
     for d in DIRS:
         d.mkdir(parents=True, exist_ok=True)
     rebuild_index()
+    _warm_vectors()
     return stats()
 
 

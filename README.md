@@ -10,6 +10,8 @@
 - **探路省钱**：每条消息先 `ping` 本地 Ollama（约 0.5 秒），通了走本地；不通或本地报错才转云端，不做“并发再取消”的白扣费。
 - **双核路由**：`auto / local / cloud` 三挡；主人和访客分开限额；云端只打一次，失败不重试。
 - **平台解耦**：`main.py` 不 import 任何聊天 SDK；所有平台差异都在 `adapters/`。
+- **语义召回（可选）**：标签打不中时，用本地 Ollama 的 embedding 做一层余弦近邻召回；取不到向量就静默退回标签 + bigram，不拖慢主流程。
+- **夜间巩固（可选）**：`consolidate.py` 默认只出「近重复簇」报告；加 `--go` 才把重复项改名成 `.txt.dup`，保护集（情绪高 / 决策承诺身份类）不参与合并，可人工回滚。
 - **深度思考（可选）**：单独发一个 `&` 切换两段式——先让模型列 2~3 条要点打草稿，再照要点用助手口气成稿；草稿不入记忆库。每次思考写一行 `deep_think_trace.jsonl`，`mind_window.py` 可实时查看。
 - **可验证的“真本地”**：断网、断云端时，记忆仍从 `tag_index.json` + 本地 TXT 读取；7B 模型仍能做出“模糊回忆”。
 
@@ -133,6 +135,29 @@ python mind_window.py     # 只读，零依赖（tkinter 是 Python 标准库；
 
 关闭窗口不影响机器人；`deep_think.json`（开关）和 trace 都在 `data/` 下，可由 `DEEP_THINK_STATE` / `DEEP_THINK_TRACE` 覆盖。
 
+## 语义层与夜间巩固（可选）
+
+**语义召回**（`mem_embed.py`）：记忆写入时把正文压成一个向量存 `data/memory_vectors.json`；召回时如果标签打中不足 2 条，就再按余弦取近邻。默认走本地 Ollama 的 `/api/embeddings`（`nomic-embed-text`），不出网、不花钱；也可以显式配一个 OpenAI 兼容接口：
+
+```ini
+EMBED_PROVIDER=ollama          # ollama | openai | auto
+EMBED_MODEL=nomic-embed-text
+# 仅 openai：EMBED_API_BASE=https://...  EMBED_API_KEY=...
+```
+
+取不到向量就返回 None，召回退回标签 + bigram，**不会阻塞主流程**；换模型后维度对不上会直接不用旧向量。
+
+**夜间巩固**（`consolidate.py`）：默认 dry-run，只读记忆、用二元组 Jaccard 找近重复簇并出报告：
+
+```bash
+python consolidate.py --threshold 0.6     # 出报告，不动原文
+python consolidate.py --go                # 把重复项改名成 .txt.dup（可回滚）
+```
+
+保护集（出现情绪词 / 决策·承诺·身份类关键词，或两条 tag 交集为空）不参与合并；每次 `--go` 都会写一份清单 JSON，回滚只需去掉 `.dup` 后缀。
+
+更多可复制的「模式」（视觉转述、主动搭话降噪三件套）见 [docs/PATTERNS.md](docs/PATTERNS.md)。
+
 ## 目录
 
 ```text
@@ -141,6 +166,8 @@ python mind_window.py     # 只读，零依赖（tkinter 是 Python 标准库；
 ├── config.py                # .env / 路径 / 参数
 ├── router.py                # ping + 本地/云端 + 额度 + 挡位
 ├── memory.py                # 四层物理记忆 + tag_index + 衰减
+├── mem_embed.py             # 语义层：本地 embedding + 余弦召回（可选）
+├── consolidate.py           # 夜间巩固：近重复聚类报告 / --go 下架（可选）
 ├── anti_repeat.py           # 防复读 + polish
 ├── deep_think.py            # 深度思考：两段式草稿→成稿 + trace
 ├── mind_window.py           # 只读 trace 的思维链窗口（tkinter，零依赖）
