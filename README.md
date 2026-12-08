@@ -10,6 +10,7 @@
 - **探路省钱**：每条消息先 `ping` 本地 Ollama（约 0.5 秒），通了走本地；不通或本地报错才转云端，不做“并发再取消”的白扣费。
 - **双核路由**：`auto / local / cloud` 三挡；主人和访客分开限额；云端只打一次，失败不重试。
 - **平台解耦**：`main.py` 不 import 任何聊天 SDK；所有平台差异都在 `adapters/`。
+- **深度思考（可选）**：单独发一个 `&` 切换两段式——先让模型列 2~3 条要点打草稿，再照要点用助手口气成稿；草稿不入记忆库。每次思考写一行 `deep_think_trace.jsonl`，`mind_window.py` 可实时查看。
 - **可验证的“真本地”**：断网、断云端时，记忆仍从 `tag_index.json` + 本地 TXT 读取；7B 模型仍能做出“模糊回忆”。
 
 ## 3 步快速启动
@@ -115,6 +116,23 @@ python memory_map.py --out memory_map.html
 打开 `memory_map.html`，节点就是你的标签和记忆文件。
 **本项目可视化直接读取本地 `tag_index.json`；不读本地索引的演示，大概率只是套了层星空皮肤。**
 
+## 深度思考模式（可选）
+
+小参数量的本地模型没有可用的思维链。这个模式用**两次本地调用**模拟“先打草稿、再照草稿说话”：
+
+1. 第一段只列 2~3 条要点（不管语气）；
+2. 第二段照要点、用助手自己的口气回一句短话。
+
+单独发一个 **`&`** 切换开/关（开了回「开」，关了回「关」）；其它任何话都照常聊天。两段都强制 `allow_cloud=False`，草稿**不会**写进记忆库，成稿才走原来的保存流程。
+
+每次思考（或回退到单段）会往 `data/deep_think_trace.jsonl` 追加一行：`user / draft / final / secs / fallback / on`。想看过程就启动窗口：
+
+```bash
+python mind_window.py     # 只读，零依赖（tkinter 是 Python 标准库；Linux 需装 python3-tk）
+```
+
+关闭窗口不影响机器人；`deep_think.json`（开关）和 trace 都在 `data/` 下，可由 `DEEP_THINK_STATE` / `DEEP_THINK_TRACE` 覆盖。
+
 ## 目录
 
 ```text
@@ -124,6 +142,8 @@ python memory_map.py --out memory_map.html
 ├── router.py                # ping + 本地/云端 + 额度 + 挡位
 ├── memory.py                # 四层物理记忆 + tag_index + 衰减
 ├── anti_repeat.py           # 防复读 + polish
+├── deep_think.py            # 深度思考：两段式草稿→成稿 + trace
+├── mind_window.py           # 只读 trace 的思维链窗口（tkinter，零依赖）
 ├── security.py              # 主人闸 + 路径锁 + 出站脱敏
 ├── persona.py               # 通用人设
 ├── memory_map.py            # tag_index.json -> 交互式星空图
