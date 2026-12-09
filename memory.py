@@ -277,8 +277,21 @@ def _strip_header(text):
 
 
 def rebuild_index():
-    """TXT 是真源；扫描可检索目录重建 v2 索引（标签 + 双轨分）。"""
+    """TXT 是真源；扫描可检索目录重建 v2 索引（标签 + 双轨分）。
+
+    2026-12-09：**保留已有条目的分数**。以前这里无条件写初值，
+    只要 init() 走到重建，重启后所有记忆的 fast/slow/hit_total 全部归零，
+    双轨打分 / 命中回血 / 分段衰减全部失效（豆包审查第 1 条）。
+    现在：能读到旧索引的同路径条目，就把分数日期整段搬过来，只给新文件写初值。
+    """
     with _LOCK:
+        old_items = {}
+        try:
+            prev = _read_index()
+            if int(prev.get("version") or 0) == 2 and isinstance(prev.get("items"), dict):
+                old_items = prev["items"]
+        except Exception:
+            old_items = {}
         tags = {}
         items = {}
         today = _today()
@@ -286,14 +299,28 @@ def rebuild_index():
             tier = FOLDER_TIER.get(folder.name, "daily")
             for path in sorted(folder.glob("*.txt")):
                 rel = _rel(path)
-                if tier == "core":
-                    fast, slow = FAST_CAP, 100.0      # 永久记忆：不参与衰减
-                elif tier == "fuzzy":
-                    fast, slow = 10.0, 5.0            # 老的模糊区文件：补一个偏低的分
+                kept = old_items.get(rel)
+                if isinstance(kept, dict) and kept.get("fast") is not None:
+                    # 老条目：分数、命中、日期原样保留
+                    items[rel] = {
+                        "fast": float(kept.get("fast") or 0.0),
+                        "slow": float(kept.get("slow") or 0.0),
+                        "hit_date": kept.get("hit_date") or "",
+                        "slow_date": kept.get("slow_date") or "",
+                        "last_decay": kept.get("last_decay") or today,
+                    }
+                    if kept.get("hit_total"):
+                        items[rel]["hit_total"] = int(kept["hit_total"])
                 else:
-                    fast, slow = INIT_FAST, INIT_SLOW
-                items[rel] = {"fast": fast, "slow": slow, "hit_date": "",
-                              "slow_date": "", "last_decay": today}
+                    # 新文件：按分区给初值
+                    if tier == "core":
+                        fast, slow = FAST_CAP, 100.0      # 永久记忆：不参与衰减
+                    elif tier == "fuzzy":
+                        fast, slow = 10.0, 5.0            # 老的模糊区文件：补一个偏低的分
+                    else:
+                        fast, slow = INIT_FAST, INIT_SLOW
+                    items[rel] = {"fast": fast, "slow": slow, "hit_date": "",
+                                  "slow_date": "", "last_decay": today}
                 for tag in _read_tags(path):
                     tags.setdefault(tag, [])
                     if rel not in tags[tag]:
@@ -445,7 +472,11 @@ def save_memory(content, tags=None, is_emotion_high=False):
     if not tag_list:
         tag_list = ["未分类"]
 
-    folder = CORE_DIR if bool(is_emotion_high) else DAILY_DIR
+    # 2026-12-09：高情绪**不再直进永久区**。以前 is_emotion_high 就直接写 CORE_DIR，
+    #   而情绪分阈值只有 0.72：「下周高数考试，很重要，别忘！」这种日常话会被判成永久记忆，
+    #   永不衰减；同时下面 slow=INIT_SLOW_EMOTION 的分支永远走不到（死代码）。
+    #   现在：一律进 daily，情绪只影响慢轨起点（8 分起步，衰减更慢），仍会被遗忘曲线管着。
+    folder = DAILY_DIR
     tier = FOLDER_TIER[folder.name]
     header = (
         "# tags: %s\n"
@@ -502,6 +533,8 @@ except Exception:                                # 语义层缺了照常跑
     mem_embed = None
 
 VEC_TOP = int(os.getenv("MEM_VEC_TOP") or "8")
+# 2026-12-09：召回条数对齐真机 top_k=3（以前硬编码 2，永久区又排最前，日常记忆挤不进来）
+MEM_TOPK = int(os.getenv("MEM_TOPK") or "3")
 VEC_FLOOR = float(os.getenv("MEM_VEC_FLOOR") or "0.55")
 _VEC = {"index": None, "avail": (0.0, False), "lock": threading.Lock(), "warmed": False}
 
@@ -514,6 +547,14 @@ def _embed_available():
     if now - ts < 60:
         return ok
     ok = bool(mem_embed.available())
+    if not ok and not _VEC.get("warned"):
+        # 2026-12-09：不再静默降级。以前模型没装就悄悄只用标签召回，
+        #   运行方根本不知道语义层没开机（豆包审查第 5 条）。
+        _VEC["warned"] = True
+        _m = getattr(mem_embed, "EMBED_MODEL", "?")
+        log.warning("语义层不可用（embedding 模型 %s 没装或没配 key）→ 本轮只用标签+bigram 召回。"
+                    "启用方法：ollama pull %s，或设 EMBED_PROVIDER=openai + EMBED_API_BASE/EMBED_API_KEY",
+                    _m, _m)
     _VEC["avail"] = (now, ok)
     return ok
 
@@ -646,7 +687,7 @@ def retrieve_memory(user_input):
         used = 0
         changed = False
         now = time.time()
-        for rel, _w, item in _ranked(entries)[:2]:
+        for rel, _w, item in _ranked(entries)[:MEM_TOPK]:
             real, _display, state, _rank = score_of(item)
             try:
                 path = _abs(rel)
@@ -789,10 +830,22 @@ def start_decay_thread(interval=3600):
 
 # ---------------------------------------------------------------- 启动 / 统计
 def init():
-    # 启动时遍历所有 TXT，重建一遍 JSON（TXT 才是真源）
+    """启动入口：建目录 + 读索引。
+
+    2026-12-09：不再无条件重建。索引存在、版本 2、items 非空 → 直接用，
+    只有缺失/版本不符/空索引才 rebuild（rebuild 现在也会保留已有分数）。
+    """
     for d in DIRS:
         d.mkdir(parents=True, exist_ok=True)
-    rebuild_index()
+    need = True
+    try:
+        cur = _read_index()
+        need = not (int(cur.get("version") or 0) == 2 and isinstance(cur.get("items"), dict)
+                    and cur["items"])
+    except Exception:
+        need = True
+    if need:
+        rebuild_index()
     _warm_vectors()
     return stats()
 

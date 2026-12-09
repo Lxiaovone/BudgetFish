@@ -37,8 +37,13 @@ MEM_DIR = Path(os.getenv("MEM_DIR") or BOT)
 OUT_DIR = Path(os.getenv("CONSOLIDATE_OUT") or MEM_DIR)
 DEFAULT_DIRS = ("Mem_Daily", "Mem_Fuzzy")
 TAG_RE = re.compile(r"^#\s*tags:\s*(.+)$", re.M)
-EMO_KW = ("生气", "难过", "开心", "害怕", "哭", "骂", "喜欢", "讨厌", "重要", "记住", "别忘")
-KEEP_KW = ("决定", "答应", "承诺", "以后不", "再也不", "生日", "名字", "身份", "密码", "医院", "药")
+# 2026-12-09：保护词表收窄。以前 EMO_KW 含「喜欢 / 重要 / 记住 / 别忘」这类高频词，
+#   实测把绝大多数记忆都判成「必须保护」，几乎不合（豆包审查第 4 条）。
+#   现在：情绪只留真正的强情绪；「重要/记住/别忘」这类泛化提醒不算保护；
+#   承诺/身份/健康/账号这类不可再生的才保护。
+EMO_KW = ("生气", "难过", "开心", "害怕", "哭", "骂", "讨厌")
+KEEP_KW = ("决定", "答应", "承诺", "以后不", "再也不", "生日", "名字", "身份",
+           "密码", "医院", "药", "过敏", "钥匙")
 
 
 def bigrams(s):
@@ -167,7 +172,14 @@ def main(argv=None):
             mark = "⛔" if protected(m) else "❌"
             lines.append("%s `%s` — %s" % (mark, m["name"], m["body"][:60]))
             if a.go and not protected(m):
+                # 2026-12-09：同一天重跑 / 之前留下过同名 .dup 时，
+                #   rename 会抛 FileExistsError 把整个 --go 中断（后面的清单也不全）。
+                #   现在撞名就加序号，绝不因为一条撞名放弃整批。
                 dup = m["path"].with_suffix(".txt.dup")
+                n = 1
+                while dup.exists():
+                    dup = m["path"].with_suffix(".txt.dup.%d" % n)
+                    n += 1
                 m["path"].rename(dup)
                 manifest.append({"dropped": m["name"], "kept": canonical["name"],
                                  "cluster": gi, "at": today})
