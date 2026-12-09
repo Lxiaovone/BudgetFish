@@ -13,7 +13,7 @@ SCRIPT = ROOT / "consolidate.py"
 
 MEM_A = "用户：下周三考高数\n助手：知道了，下周三高数考试，带计算器。"
 MEM_B = MEM_A + "\n助手：复习重点也看过了，下周三高数考试。"
-MEM_C = "用户：下周三考高数\n助手：这件事很重要，考高数。"
+MEM_C = "用户：下周三考高数\n助手：这件事很重要，考高数。密码是 123456。"
 
 
 class ConsolidateTest(unittest.TestCase):
@@ -24,7 +24,8 @@ class ConsolidateTest(unittest.TestCase):
         self.out = self.tmp / "out"
         self._write("mem_001.txt", MEM_A, "考试, 高数")
         self._write("mem_002.txt", MEM_B, "考试, 高数")
-        self._write("mem_003.txt", MEM_C, "考试, 高数")     # 含「重要」→ 保护集
+        # 2026-12-09：保护词表收窄后「重要」不再算保护，改用真正不可再生的「密码」
+        self._write("mem_003.txt", MEM_C, "考试, 高数")     # MEM_C 现含「密码」→ 保护集
         self._write("mem_004.txt", "用户：今天吃了面\n助手：好。", "吃饭")
 
     def _write(self, name, body, tags):

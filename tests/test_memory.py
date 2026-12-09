@@ -77,6 +77,13 @@ class MemoryTest(unittest.TestCase):
         # 快轨封顶：绝不能超过 FAST_CAP
         self.assertLessEqual(item["fast"], mm.FAST_CAP)
 
+    def test_emotion_memory_stays_daily(self):
+        # 2026-12-09：高情绪不再写 Mem_Core，而是留 daily、慢轨起点 8（INIT_SLOW_EMOTION）
+        p = mm.save_memory("生日是 5 月 1 日", ["生日"], True)
+        self.assertEqual(Path(p).parent.name, mm.DAILY_DIR.name)
+        item = mm._read_index()["items"][_rel_of(p)]
+        self.assertAlmostEqual(item["slow"], mm.INIT_SLOW_EMOTION, places=2)
+
     def test_emotion_memory_decays_slower(self):
         p = mm.save_memory("特别难过的事", ["心情"], True)
         item = mm._read_index()["items"][_rel_of(p)]
@@ -116,13 +123,19 @@ class MemoryTest(unittest.TestCase):
         self.assertNotIn(rel, mm._read_index()["items"])
 
     def test_core_never_decays(self):
-        p = mm.save_memory("生日是 5 月 1 日", ["生日"], True)
-        rel = _rel_of(p)
+        # 2026-12-09：高情绪不再自动进永久区（改留 daily、慢轨起点 8）。
+        # 永久区现在是「手工放进 Mem_Core 的条目」，这里直接构造一条来验证"不衰减"。
+        mm.CORE_DIR.mkdir(parents=True, exist_ok=True)
+        f = mm.CORE_DIR / "mem_900.txt"
+        f.write_text("# tags: 生日\n# created: 2026-12-08T10:00:00\n# tier: core\n---\n"
+                     "生日是 5 月 1 日\n", encoding="utf-8")
+        mm.rebuild_index()
+        rel = mm._rel(f)
         old = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
         _patch_item(rel, last_decay=old)
         before = mm._read_index()["items"][rel]["slow"]
         mm.decay_task()
-        self.assertTrue(Path(p).exists())
+        self.assertTrue(f.exists())
         self.assertAlmostEqual(mm._read_index()["items"][rel]["slow"], before, places=2)
 
     def test_decay_aborts_when_too_many_die(self):
@@ -211,6 +224,45 @@ class DecayBandsTest(unittest.TestCase):
     def test_sanity_slow_tail_below_hit(self):
         # 慢轨低段每日减量必须小于一次命中给的加分，否则慢轨永远攒不起来
         self.assertLess(mm.SLOW_TAIL_STEP, mm.HIT_SLOW)
+
+class IndexResetTest(unittest.TestCase):
+    """回归用例（2026-12-09 豆包审查第 1 条）：重启/重建索引绝不能清零分数。"""
+
+    def setUp(self):
+        for d in (mm.CORE_DIR, mm.DAILY_DIR, mm.FUZZY_DIR, mm.ARCHIVE_DIR):
+            for f in d.glob("*.txt"):
+                f.unlink()
+        mm._atomic_write_json(mm.INDEX_PATH, {"version": 2, "items": {}})
+
+    def test_init_keeps_scores(self):
+        p = mm.save_memory("周三考试很重要", ["考试"], False)
+        rel = _rel_of(p)
+        _patch_item(rel, fast=23.0, slow=11.0, hit_total=7, last_decay="2026-12-01")
+        mm.init()
+        item = mm._read_index()["items"][rel]
+        self.assertAlmostEqual(item["fast"], 23.0, places=2)
+        self.assertAlmostEqual(item["slow"], 11.0, places=2)
+        self.assertEqual(item.get("hit_total"), 7)
+
+    def test_rebuild_keeps_scores(self):
+        p = mm.save_memory("周三考试很重要", ["考试"], False)
+        rel = _rel_of(p)
+        _patch_item(rel, fast=12.5, slow=6.5, hit_total=3, last_decay="2026-12-02")
+        mm.rebuild_index()
+        item = mm._read_index()["items"][rel]
+        self.assertAlmostEqual(item["fast"], 12.5, places=2)
+        self.assertAlmostEqual(item["slow"], 6.5, places=2)
+        self.assertEqual(item.get("hit_total"), 3)
+
+    def test_rebuild_still_sees_new_files(self):
+        # 重建时新文件仍要能补进来（保留旧分数不能变成"不认新文件"）
+        p = mm.save_memory("周三考试很重要", ["考试"], False)
+        rel = _rel_of(p)
+        data = mm._read_index()
+        data["items"].pop(rel, None)          # 模拟索引里缺这一条
+        mm._atomic_write_json(mm.INDEX_PATH, data)
+        mm.rebuild_index()
+        self.assertIn(rel, mm._read_index()["items"])
 
 
 if __name__ == "__main__":
